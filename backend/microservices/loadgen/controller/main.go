@@ -585,11 +585,10 @@ func buildRunnerContainer(cfg config, queued queueJob, topicName string) corev1.
 		ImagePullPolicy: corev1.PullAlways,
 		Env: []corev1.EnvVar{
 			{Name: "RUN_ID", Value: queued.RunID},
-			{Name: "SUBMISSION_ID", Value: queued.SubmissionID},              // NEW
-			{Name: "TOPIC_NAME", Value: topicName},                           // NEW
-			{Name: "REDPANDA_BOOTSTRAP_SERVERS", Value: cfg.RedpandaBrokers}, // NEW
-			{Name: "REDPANDA_SASL_USERNAME", Value: cfg.RedpandaUsername},    // NEW
-			{Name: "REDPANDA_SASL_PASSWORD", Value: cfg.RedpandaPassword},    // NEW
+			{Name: "SUBMISSION_ID", Value: queued.SubmissionID},
+			{Name: "CONTESTANT_INGRESS_ADDR", Value: fmt.Sprintf("microvm-%s.%s.svc.cluster.local:9100", queued.SubmissionID, cfg.Namespace)},
+			{Name: "TELEMETRY_ADDR", Value: fmt.Sprintf("telemetry-%s.%s.svc.cluster.local:8081", queued.SubmissionID, cfg.Namespace)},
+			{Name: "TOPIC_NAME", Value: topicName},
 
 			{Name: "CONTROLLER_URL", Value: controllerURL},
 			{Name: "BOTS_PER_POD", Value: strconv.Itoa(cfg.BotsPerPod)},

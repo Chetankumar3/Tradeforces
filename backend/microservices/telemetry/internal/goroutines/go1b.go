@@ -1,127 +1,118 @@
 package goroutines
 
 import (
-	"errors"
+	"fmt"
 	"log"
 	"net"
-	"runtime"
-	"sync"
-	"syscall"
+	"sort"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/iicpc/telemetry/internal/types"
 )
 
-// RunGo1B is the Ingress TCP Writer. It reads OrderMessages from memoryCh and
-// writes their raw FIX bytes to the contestant engine via syscall.Write on a raw
-// fd (non-blocking, so kernel EAGAIN is visible). Immediately after the write it
-// timestamps the ingress and forwards an IngressEvent to Go4.
-//
-// ingressConn is passed (and held) only to keep the connection alive so the GC
-// cannot finalize it and invalidate the raw fd.
+// RunGo1B is the Dispatcher & Replayer. It reads PodEvent structs from CH_1,
+// buffers ORDER_ACK events briefly to sort them by ord_id, replays order_details
+// to the Shadow VM (via shadowIngressConn), forwards latency tuples to ch2,
+// and forwards TRADE_FILL events immediately to tradeCh (Go2).
+// computeFixChecksum returns the integer checksum for a FIX message represented as bytes.
+func computeFixChecksum(b []byte) int {
+	sum := 0
+	for _, by := range b {
+		sum += int(by)
+	}
+	return sum % 256
+}
 
-var total_out_messages = int64(0)
+// buildNewOrderFIX creates a minimal FIX NewOrderSingle for replay to the Shadow VM.
+func buildNewOrderFIX(clOrdID, symbol string, side int, price, qty float64) []byte {
+	fields := []string{
+		"35=D",
+		"11=" + clOrdID,
+		"55=" + symbol,
+		"54=" + strconv.Itoa(side),
+		"38=" + fmt.Sprintf("%v", qty),
+		"44=" + fmt.Sprintf("%v", price),
+		"40=2",
+		"59=0",
+		"52=" + time.Now().UTC().Format("20060102-15:04:05.000"),
+	}
+	body := strings.Join(fields, "\x01") + "\x01"
+	header := "8=FIX.4.2\x01"
+	fullNoLen := header + fmt.Sprintf("9=%d\x01", len(body)) + body
+	ck := computeFixChecksum([]byte(fullNoLen))
+	msg := fullNoLen + fmt.Sprintf("10=%03d\x01", ck)
+	return []byte(msg)
+}
 
-func RunGo1B(fd uintptr, ingressConn net.Conn,
-	memoryCh <-chan types.OrderMessage, ingressCh chan<- types.IngressEvent,
-	stopChan chan struct{}, logger *log.Logger) {
+func RunGo1B(ingressConn net.Conn, shadowIngressConn net.Conn,
+	ch1 <-chan types.PodEvent, ch2 chan<- types.LatencyPacket, tradeCh chan<- types.PodEvent,
+	stopChan <-chan struct{}, logger *log.Logger) {
 
-	var stopOnce sync.Once
-	blockageCount := 0
+	// simple batching window to allow out-of-order arrivals to be sorted
+	batch := make([]types.PodEvent, 0, 128)
+	flushTimer := time.NewTimer(50 * time.Millisecond)
+	defer flushTimer.Stop()
 
-	// permanentStop closes stop_chan exactly once (sync.Once guarantees single close).
-	permanentStop := func() {
-		stopOnce.Do(func() { close(stopChan) })
+	flush := func() {
+		if len(batch) == 0 {
+			return
+		}
+		// sort by OrdID numeric ascending
+		sort.Slice(batch, func(i, j int) bool { return batch[i].OrdID < batch[j].OrdID })
+		for _, ev := range batch {
+			// send order_details to shadow as FIX for replay
+			if ev.OrderDetails != nil && shadowIngressConn != nil {
+				fix := buildNewOrderFIX(ev.SeqNum, ev.OrderDetails.Symbol, ev.OrderDetails.Side, ev.OrderDetails.Price, ev.OrderDetails.Qty)
+				// best-effort non-blocking write
+				go func(b []byte) { _, _ = shadowIngressConn.Write(b) }(fix)
+			}
+			// forward timestamps to latency scorer
+			if ev.EventType == "ORDER_ACK" {
+				select {
+				case ch2 <- types.LatencyPacket{SeqNum: ev.SeqNum, TInNs: ev.TInNs, TAckNs: ev.TAckNs}:
+				default:
+					if logger != nil {
+						logger.Printf("Go1B: ch2 full, dropping latency pkt seq=%s", ev.SeqNum)
+					}
+				}
+			}
+		}
+		batch = batch[:0]
 	}
 
 	for {
-		var msg types.OrderMessage
 		select {
 		case <-stopChan:
 			return
-		case msg = <-memoryCh:
-		}
-
-		if err := writeAll(fd, msg.RawBytes, &blockageCount, permanentStop, logger); err != nil {
-			return // stop_chan already closed inside writeAll
-		}
-		runtime.KeepAlive(ingressConn)
-
-		tIngress := time.Now().UnixNano() // IMMEDIATELY after write -- no code between write and here
-
-		select {
-		case ingressCh <- types.IngressEvent{OrdID: msg.OrdID, TIngress: tIngress}:
-		case <-stopChan:
-			return
-		}
-
-		if debugEnabled {
-			total_out_messages++
-			logger.Printf("Go1B: sent ord_id=%s total messages sent till now=%d", msg.OrdID, total_out_messages)
-		}
-	}
-}
-
-// writeAll writes the entire buffer to the raw fd, handling partial writes and
-// kernel backpressure (EAGAIN). Backpressure policy:
-//   - if a single write blocks (EAGAIN) for more than 15s, stop permanently;
-//   - if EAGAIN is resolved 4 or more times across the session, stop permanently.
-func writeAll(fd uintptr, buf []byte,
-	blockageCount *int, permanentStop func(),
-	logger *log.Logger) error {
-
-	written := 0
-	blockStart := time.Time{}
-	wasBlocked := false
-
-	for written < len(buf) {
-		n, err := writeRaw(fd, buf[written:])
-		if n > 0 {
-			written += n
-		}
-
-		if err == syscall.EAGAIN || err == syscall.EWOULDBLOCK {
-			if !wasBlocked {
-				blockStart = time.Now()
-				wasBlocked = true
-				if debugEnabled {
-					logger.Printf("Go1B: EAGAIN start, blockage_count=%d", *blockageCount)
+		case ev := <-ch1:
+			if ev.EventType == "TRADE_FILL" {
+				// forward to Go2 immediately
+				select {
+				case tradeCh <- ev:
+				default:
+					if logger != nil {
+						logger.Printf("Go1B: tradeCh full, dropping TRADE_FILL seq=%s", ev.SeqNum)
+					}
 				}
+				continue
 			}
-			if time.Since(blockStart) > 15*time.Second {
-				if debugEnabled {
-					logger.Printf("Go1B: single blockage exceeded 15s, stopping permanently")
+			// ORDER_ACK: buffer
+			batch = append(batch, ev)
+			if len(batch) >= 128 {
+				flush()
+				if !flushTimer.Stop() {
+					select {
+					case <-flushTimer.C:
+					default:
+					}
 				}
-				permanentStop()
-				return errors.New("permanent stop: 15s single blockage")
+				flushTimer.Reset(50 * time.Millisecond)
 			}
-			runtime.Gosched() // yield; retry the same write
-			continue
-		}
-
-		if err != nil {
-			if debugEnabled {
-				logger.Printf("Go1B: write error: %v", err)
-			}
-			return err
-		}
-		// err == nil: partial or full write succeeded; loop continues if written < len(buf).
-	}
-
-	// All bytes written. If we hit EAGAIN before completing, count one blockage event.
-	if wasBlocked {
-		*blockageCount++
-		if debugEnabled {
-			logger.Printf("Go1B: EAGAIN resolved, blockage_count=%d", *blockageCount)
-		}
-		if *blockageCount >= 4 {
-			if debugEnabled {
-				logger.Printf("Go1B: 4 blockages reached, stopping permanently")
-			}
-			permanentStop()
-			return errors.New("permanent stop: 4 blockages")
+		case <-flushTimer.C:
+			flush()
+			flushTimer.Reset(50 * time.Millisecond)
 		}
 	}
-
-	return nil
 }

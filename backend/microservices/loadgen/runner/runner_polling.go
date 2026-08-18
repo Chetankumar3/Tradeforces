@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +10,7 @@ import (
 	"log"
 	"math"
 	"math/rand"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -23,8 +23,6 @@ import (
 	"syscall"
 	"time"
 
-	kafka "github.com/segmentio/kafka-go"
-	"github.com/segmentio/kafka-go/sasl/scram"
 	"github.com/shirou/gopsutil/v3/cpu"
 )
 
@@ -141,7 +139,6 @@ type resultRequest struct {
 type bot struct {
 	id         int
 	cfg        config
-	writer     *kafka.Writer // NEW
 	gate       *tickGate
 	stats      *runStats
 	rand       *rand.Rand
@@ -177,48 +174,9 @@ func main() {
 	}
 }
 
-func newRedpandaWriter(cfg config) (*kafka.Writer, error) {
-	if len(cfg.RedpandaBrokers) == 0 {
-		return nil, errors.New("REDPANDA_BOOTSTRAP_SERVERS is required")
-	}
-	if cfg.TopicName == "" {
-		return nil, errors.New("TOPIC_NAME is required")
-	}
-
-	w := &kafka.Writer{
-		Addr:         kafka.TCP(cfg.RedpandaBrokers...),
-		Topic:        cfg.TopicName,
-		Balancer:     &kafka.Hash{}, // same submission_id keeps the same partition
-		RequiredAcks: kafka.RequireOne,
-		BatchSize:    100,
-		BatchTimeout: 5 * time.Millisecond,
-		Compression:  kafka.Snappy,
-	}
-
-	// If your Redpanda Cloud cluster needs TLS/SASL, wire it here.
-	if cfg.RedpandaUsername != "" {
-		mech, err := scram.Mechanism(scram.SHA256, cfg.RedpandaUsername, cfg.RedpandaPassword)
-		if err != nil {
-			return nil, fmt.Errorf("create scram mechanism: %w", err)
-		}
-		w.Transport = &kafka.Transport{
-			TLS:  &tls.Config{},
-			SASL: mech,
-		}
-	}
-
-	return w, nil
-}
-
 // run starts one bot-runner process. In Kubernetes, each bot-runner pod runs
 // this same process and receives its own share of the benchmark profile.
 func run(ctx context.Context, cfg config) error {
-	writer, err := newRedpandaWriter(cfg)
-	if err != nil {
-		return fmt.Errorf("create redpanda writer: %w", err)
-	}
-	defer writer.Close()
-
 	stats := &runStats{
 		phases: make([]phaseMetrics, 0),
 	}
@@ -239,7 +197,6 @@ func run(ctx context.Context, cfg config) error {
 		b := &bot{
 			id:     i,
 			cfg:    cfg,
-			writer: writer,
 			gate:   gate,
 			stats:  stats,
 			rand:   rand.New(rand.NewSource(time.Now().UnixNano() + int64(i))),
@@ -253,8 +210,8 @@ func run(ctx context.Context, cfg config) error {
 	}
 
 	log.Printf(
-		"run_id=%s submission_id=%s topic=%s bots_per_pod=%d phases=%d",
-		cfg.RunID, cfg.SubmissionID, cfg.TopicName, cfg.BotsPerPod, len(cfg.Phases),
+		"run_id=%s submission_id=%s contestant_addr=%s bots_per_pod=%d phases=%d",
+		cfg.RunID, cfg.SubmissionID, cfg.ContestantAddr, cfg.BotsPerPod, len(cfg.Phases),
 	)
 
 	if err := runPhases(runCtx, cfg, gate, stats); err != nil {
@@ -757,32 +714,128 @@ func (b *bot) publishEvent(ctx context.Context, payload any) bool {
 		value = []byte(v)
 	default:
 		b.stats.failed.Add(1)
-		log.Printf("REDPANDA PAYLOAD ERROR: unsupported payload type %T", payload)
+		log.Printf("PAYLOAD ERROR: unsupported payload type %T", payload)
 		return false
 	}
 
 	if len(value) == 0 {
 		b.stats.failed.Add(1)
-		log.Printf("REDPANDA PAYLOAD ERROR: empty payload")
+		log.Printf("PAYLOAD ERROR: empty payload")
 		return false
 	}
 
 	b.stats.sent.Add(1)
 
-	writeCtx, cancel := context.WithTimeout(ctx, b.cfg.RequestTimeout)
-	defer cancel()
+	// Dial contestant ingress and write payload
+	dialCtx, dialCancel := context.WithTimeout(ctx, 3*time.Second)
+	defer dialCancel()
 
-	if err := b.writer.WriteMessages(writeCtx, kafka.Message{
-		Key:   []byte(b.cfg.SubmissionID),
-		Value: value,
-	}); err != nil {
+	conn, err := net.DialTimeout("tcp", b.cfg.ContestantAddr, 3*time.Second)
+	if err != nil {
 		b.stats.failed.Add(1)
-		log.Printf("REDPANDA PUBLISH ERROR: %v", err)
+		log.Printf("CONTESTANT DIAL ERROR: %v", err)
 		return false
 	}
+	defer conn.Close()
 
-	b.stats.success.Add(1)
+	// write
+	if _, err := conn.Write(value); err != nil {
+		b.stats.failed.Add(1)
+		log.Printf("CONTESTANT WRITE ERROR: %v", err)
+		return false
+	}
+	tIn := time.Now().UnixNano()
+
+	// try to read a single response frame (non-blocking with short deadline)
+	_ = conn.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+	respBuf := make([]byte, 4096)
+	n, err := conn.Read(respBuf)
+	var respStr string
+	if err != nil {
+		if ne, ok := err.(net.Error); ok && ne.Timeout() {
+			// read timeout, no response available
+		} else {
+			// real error
+			log.Printf("CONTESTANT READ ERROR: %v", err)
+		}
+		respStr = ""
+	} else {
+		respStr = string(respBuf[:n])
+	}
+	tAck := time.Now().UnixNano()
+
+	// Build telemetry payload and POST to telemetry service if configured
+	if b.cfg.TelemetryAddr != "" {
+		payload := map[string]any{
+			"submission_id": b.cfg.SubmissionID,
+			"cl_ord_id":     extractClOrdID(value),
+			"t_in_ns":       tIn,
+			"t_ack_ns":      tAck,
+			"response":      respStr,
+		}
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			b.postJSON(ctx, "http://"+b.cfg.TelemetryAddr+"/telemetry", payload)
+		}()
+	}
+
+	// Simple success/failure accounting
+	if respStr == "" {
+		b.stats.success.Add(1) // still count sent as success even if no response was received
+	} else {
+		b.stats.success.Add(1)
+	}
 	return true
+}
+
+// extractClOrdID tries to find the ClOrdID value inside a FIX payload or JSON payload.
+func extractClOrdID(value []byte) string {
+	s := string(value)
+	// quick JSON attempt
+	if strings.HasPrefix(strings.TrimSpace(s), "{") {
+		var m map[string]any
+		if err := json.Unmarshal(value, &m); err == nil {
+			if v, ok := m["cl_ord_id"]; ok {
+				return fmt.Sprint(v)
+			}
+			if v, ok := m["clOrdID"]; ok {
+				return fmt.Sprint(v)
+			}
+		}
+	}
+	// quick FIX attempt (tag 11)
+	parts := strings.Split(s, "\x01")
+	for _, p := range parts {
+		if strings.HasPrefix(p, "11=") {
+			return strings.TrimPrefix(p, "11=")
+		}
+	}
+	return ""
+}
+
+func (b *bot) postJSON(ctx context.Context, endpoint string, payload any) error {
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, resp.Body)
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("post %s status=%d", endpoint, resp.StatusCode)
+	}
+	return nil
 }
 
 type fixField struct {
@@ -1008,10 +1061,8 @@ func loadConfig() (config, error) {
 		ControllerURL: strings.TrimRight(getenv("CONTROLLER_URL", ""), "/"),
 		// NEW
 		SubmissionID:     getenv("SUBMISSION_ID", "local-submission"),
-		TopicName:        getenv("TOPIC_NAME", "orders-local"),
-		RedpandaBrokers:  splitCSV(getenv("REDPANDA_BOOTSTRAP_SERVERS", "")),
-		RedpandaUsername: getenv("REDPANDA_SASL_USERNAME", ""),
-		RedpandaPassword: getenv("REDPANDA_SASL_PASSWORD", ""),
+		ContestantAddr:   getenv("CONTESTANT_INGRESS_ADDR", "127.0.0.1:9100"),
+		TelemetryAddr:    getenv("TELEMETRY_ADDR", ""),
 
 		BotsPerPod:        getenvInt("BOTS_PER_POD", 100),
 		RequestTimeout:    time.Duration(getenvInt("REQUEST_TIMEOUT_SECONDS", 20)) * time.Second,
@@ -1021,11 +1072,8 @@ func loadConfig() (config, error) {
 		MarketWeight:      getenvInt("MARKET_WEIGHT", 25),
 		CancelWeight:      getenvInt("CANCEL_WEIGHT", 15),
 	}
-	if len(cfg.RedpandaBrokers) == 0 {
-		return cfg, errors.New("REDPANDA_BOOTSTRAP_SERVERS is required")
-	}
-	if cfg.TopicName == "" {
-		return cfg, errors.New("TOPIC_NAME is required")
+	if cfg.ContestantAddr == "" {
+		return cfg, errors.New("CONTESTANT_INGRESS_ADDR is required")
 	}
 	if cfg.SubmissionID == "" {
 		return cfg, errors.New("SUBMISSION_ID is required")

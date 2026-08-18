@@ -9,6 +9,8 @@
 #include <iomanip>
 #include <sstream>
 #include <string>
+#include <nlohmann/json.hpp>
+using json = nlohmann::json;
 
 namespace fix_gateway {
 namespace contestant_engine {
@@ -243,8 +245,70 @@ void TcpIngress::readLoop(boost::asio::ip::tcp::socket& socket) {
 void TcpIngress::routeMessage(const std::string& rawMessage) {
     auto logger = utils::Logger::getInstance().getLogger("main");
 
-    logger->info("[contestant ingress] parse[0] rawLen=" + std::to_string(rawMessage.size()) +
-                 ", start=" + std::string(rawMessage.rfind("8=FIX.4.2") != std::string::npos ? "ok" : "missing"));
+    logger->info("[contestant ingress] parse[0] rawLen=" + std::to_string(rawMessage.size()));
+
+    // Trim leading whitespace
+    size_t pos = rawMessage.find_first_not_of(" \t\r\n");
+    if (pos != std::string::npos && rawMessage[pos] == '{') {
+        // JSON ingress path (from loadgen runner)
+        try {
+            auto j = json::parse(rawMessage);
+            std::string msgType = j.value("msg_type", "D");
+            fix_engine::FIXMessage message;
+            if (msgType == "D") {
+                message = fix_engine::FIXMessage(fix_engine::MsgType::NEW_ORDER_SINGLE);
+                if (j.contains("cl_ord_id")) message.setField(11, j["cl_ord_id"].get<std::string>());
+                if (j.contains("symbol")) message.setField(55, j["symbol"].get<std::string>());
+                if (j.contains("side")) message.setField(54, j["side"].get<std::string>());
+                if (j.contains("ord_type")) message.setField(40, j["ord_type"].get<std::string>());
+                if (j.contains("price")) message.setField(44, std::to_string(j["price"].get<double>()));
+                if (j.contains("order_qty")) message.setField(38, std::to_string(j["order_qty"].get<double>()));
+                if (j.contains("transact_time")) message.setField(52, j["transact_time"].get<std::string>());
+            } else if (msgType == "F") {
+                message = fix_engine::FIXMessage(fix_engine::MsgType::ORDER_CANCEL_REQUEST);
+                if (j.contains("cl_ord_id")) message.setField(11, j["cl_ord_id"].get<std::string>());
+                if (j.contains("orig_cl_ord_id")) message.setField(41, j["orig_cl_ord_id"].get<std::string>());
+            } else {
+                logger->warn("Unsupported JSON msg_type on contestant ingress: " + msgType);
+                return;
+            }
+
+            // Ensure header fields
+            normalizeIngressMessage(message);
+
+            const std::string sessionId =
+                getenvOr("CONTESTANT_ENGINE_SESSION_ID", "CLIENT_SESSION_1");
+            std::shared_ptr<order_manager::OrderManager> orderManager;
+            orderManager = sessionManager_.getOrderManager(sessionId);
+            if (!orderManager) {
+                const auto sessionIds = sessionManager_.getSessionIds();
+                if (!sessionIds.empty()) {
+                    orderManager = sessionManager_.getOrderManager(sessionIds.front());
+                }
+            }
+            if (!orderManager) {
+                logger->warn("No FIX session available for contestant ingress (json path)");
+                return;
+            }
+
+            if (message.getMsgType() == fix_engine::MsgType::NEW_ORDER_SINGLE) {
+                logger->info("[contestant ingress] JSON dispatch=NEW_ORDER_SINGLE ClOrdID=" +
+                             message.getField(11).value_or(std::string("<missing>")));
+                orderManager->handleNewOrderSingle(message);
+            } else if (message.getMsgType() == fix_engine::MsgType::ORDER_CANCEL_REQUEST) {
+                logger->info("[contestant ingress] JSON dispatch=ORDER_CANCEL_REQUEST ClOrdID=" +
+                             message.getField(11).value_or(std::string("<missing>")));
+                orderManager->handleOrderCancelRequest(message);
+            }
+            return;
+        } catch (const std::exception& ex) {
+            logger->warn(std::string("Failed to parse JSON ingress message: ") + ex.what());
+            return;
+        }
+    }
+
+    // Fallback: treat as FIX framing
+    logger->info("[contestant ingress] parse[0] start=" + std::string(rawMessage.rfind("8=FIX.4.2") != std::string::npos ? "ok" : "missing"));
 
     if (!validateIngressMessage(rawMessage)) {
         logger->warn("Skipping invalid contestant ingress FIX message (custom parser rejected the framing)");

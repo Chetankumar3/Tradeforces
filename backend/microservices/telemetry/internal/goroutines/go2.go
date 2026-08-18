@@ -2,59 +2,90 @@ package goroutines
 
 import (
 	"bufio"
+	"encoding/json"
 	"log"
 	"net"
+	"sync/atomic"
 	"time"
 
 	"github.com/iicpc/telemetry/internal/fix"
 	"github.com/iicpc/telemetry/internal/types"
 )
 
-func RunGo2(conn net.Conn, egressCh chan<- types.EgressEvent,
-	go3Ch chan<- []byte, stopChan <-chan struct{},
-	logger *log.Logger) {
-
-	br := bufio.NewReaderSize(conn, 65536)
+// RunGo2 implements the Verification Engine.
+// - It receives contestant TRADE_FILL events via tradeCh and stores them keyed by seq_num.
+// - It also reads golden exec reports from shadowConn, compares match_price/match_qty
+//   to the contestant reports (by seq_num), and computes an accuracy percentage
+//   which it sends to correctnessOut (non-blocking, best-effort).
+func RunGo2(shadowConn net.Conn, tradeCh <-chan types.PodEvent, correctnessOut chan<- float64, logger *log.Logger) {
+	br := bufio.NewReaderSize(shadowConn, 65536)
 	var scratch [4096]byte
 
-	for {
-		n, err := fix.ReadFIXMessage(br, scratch[:])
-		if err != nil {
-			if debugEnabled {
-				logger.Printf("Go2: read error: %v", err)
-			}
+	// store contestant TRADE_FILLs keyed by SeqNum
+	contestantMap := make(map[string]types.PodEvent)
+	var totalShadowReports int64
+	var matchedReports int64
+
+	// helper to push correctness to channel without blocking
+	pushCorrectness := func() {
+		if totalShadowReports == 0 {
 			return
 		}
-
-		arrTime := time.Now().UnixNano()
-
-		msg := scratch[:n]
-
-		ordID := string(fix.ParseTag(msg, fix.PfxClOrdID))
-		matchID := fix.Atoi(fix.ParseTag(msg, fix.PfxTrdMatchID))
-		aggrVal := fix.ParseTag(msg, fix.PfxAggressor)
-		aggressor := len(aggrVal) > 0 && aggrVal[0] == 'Y'
-
+		pct := float64(atomic.LoadInt64(&matchedReports)) / float64(atomic.LoadInt64(&totalShadowReports)) * 100.0
 		select {
-		case egressCh <- types.EgressEvent{OrdID: ordID, MatchID: matchID,
-			Aggressor: aggressor, ArrTime: arrTime}:
-		case <-stopChan:
-			return
-		}
-
-		copyBuf := make([]byte, n)
-		copy(copyBuf, scratch[:n])
-
-		select {
-		case go3Ch <- copyBuf:
+		case correctnessOut <- pct:
 		default:
-			if debugEnabled {
-				logger.Printf("Go2: go3 channel full, dropping ord_id=%s", ordID)
+			if logger != nil {
+				logger.Printf("Go2: correctness channel full, dropping update pct=%.2f", pct)
 			}
 		}
+	}
 
-		if debugEnabled {
-			logger.Printf("Go2: exec report ord_id=%s; report=%s", ordID, msg)
+	// background ticker to occasionally push correctness in case of slow shadow
+	ticker := time.NewTicker(1 * time.Second)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case ev := <-tradeCh:
+			// store contestant trade fill by seq_num
+			contestantMap[ev.SeqNum] = ev
+		case <-ticker.C:
+			pushCorrectness()
+		default:
+			// non-blocking read of shadow messages
+			shadowConn.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+			n, err := fix.ReadFIXMessage(br, scratch[:])
+			if err != nil {
+				// if timeout/no data, just loop
+				continue
+			}
+			atomic.AddInt64(&totalShadowReports, 1)
+			msg := scratch[:n]
+			seq := string(fix.ParseTag(msg, fix.PfxClOrdID))
+			// parse match price (Tag 31) and qty (Tag 32)
+			price := fix.ParseFloat(fix.ParseTag(msg, fix.PfxLastPx))
+			qty := fix.ParseFloat(fix.ParseTag(msg, fix.PfxLastQty))
+			if c, ok := contestantMap[seq]; ok {
+				// compare
+				if price == c.MatchPrice && qty == c.MatchQty {
+					atomic.AddInt64(&matchedReports, 1)
+				}
+				// optionally delete to bound memory
+				delete(contestantMap, seq)
+			}
+			// push correctness update after processing this shadow report
+			pushCorrectness()
+			if logger != nil {
+				// log high-level info
+				if b, _ := json.Marshal(struct{
+					Seq string  `json:"seq"`
+					P   float64 `json:"price"`
+					Q   float64 `json:"qty"`
+				}{seq, price, qty}); b != nil {
+					logger.Printf("Go2: shadow report processed %s", string(b))
+				}
+			}
 		}
 	}
 }

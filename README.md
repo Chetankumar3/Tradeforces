@@ -20,6 +20,7 @@
 
 | Resource | Link |
 |----------|------|
+|Problem Statement| [Google Drive](https://drive.google.com/file/d/1YUbn3Ib4G1LPZipGpI8XaNOoOGteLOxT/view?usp=drive_link) |
 | **Demo Video** | [Google Drive Folder](https://drive.google.com/drive/folders/1tbesCiqKB--7RuhiqrSNAwkuEv1DuxQB) |
 | **Architecture Diagrams** | [Excalidraw (Sequence, Bird's-eye, Go Runtime Flow)](https://excalidraw.com/#room=b8ebf73a0c74ccbe6d63,snX8n1IqTTxGzJqEyxWntg) |
 | **Design Document** | [Google Docs](https://docs.google.com/document/d/1toqy_5Xf8u-6sPL1vU56dWp3D7-in_jifFuzY1cdfHE/edit?tab=t.0) |

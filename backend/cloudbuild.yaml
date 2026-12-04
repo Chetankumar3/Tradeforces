@@ -1,0 +1,99 @@
+# Builds & pushes every service image via Cloud Build - no local Docker
+# needed. Run from the backend/ directory:
+#
+#   gcloud builds submit --config=cloudbuild.yaml \
+#     --substitutions=_REGISTRY=us-central1-docker.pkg.dev/PROJECT_ID/tradeforces \
+#     --project=PROJECT_ID .
+#
+# Each service's build+push pair is independent (waitFor: ["-"]) so one
+# service failing doesn't block the others from building. Mirrors
+# solo_docker-build.sh, including its DOCKER_BUILDKIT=1 (telemetry's
+# Dockerfile needs BuildKit for RUN --mount=type=cache) - keep both in sync.
+
+timeout: 2400s
+options:
+  machineType: "E2_HIGHCPU_8"
+
+substitutions:
+  _REGISTRY: "us-central1-docker.pkg.dev/project-cdd074dc-6291-4d7f-a2a/tradeforces"
+
+steps:
+  - id: build-main
+    name: "gcr.io/cloud-builders/docker"
+    env: ["DOCKER_BUILDKIT=1"]
+    waitFor: ["-"]
+    args: ["build", "-f", "microservices/main/Dockerfile", "-t", "${_REGISTRY}/tradeforces-main:1.1", "."]
+  - id: push-main
+    name: "gcr.io/cloud-builders/docker"
+    waitFor: ["build-main"]
+    args: ["push", "${_REGISTRY}/tradeforces-main:1.1"]
+
+  - id: build-vmcreator
+    name: "gcr.io/cloud-builders/docker"
+    env: ["DOCKER_BUILDKIT=1"]
+    waitFor: ["-"]
+    args: ["build", "-f", "microservices/vm_creator/Dockerfile", "-t", "${_REGISTRY}/tradeforces-vmcreator:1.1", "."]
+  - id: push-vmcreator
+    name: "gcr.io/cloud-builders/docker"
+    waitFor: ["build-vmcreator"]
+    args: ["push", "${_REGISTRY}/tradeforces-vmcreator:1.1"]
+
+  - id: build-benchmark-controller
+    name: "gcr.io/cloud-builders/docker"
+    env: ["DOCKER_BUILDKIT=1"]
+    waitFor: ["-"]
+    args: ["build", "-f", "microservices/loadgen/controller/Dockerfile", "-t", "${_REGISTRY}/tradeforces-benchmark-controller:1.1", "microservices/loadgen/controller"]
+  - id: push-benchmark-controller
+    name: "gcr.io/cloud-builders/docker"
+    waitFor: ["build-benchmark-controller"]
+    args: ["push", "${_REGISTRY}/tradeforces-benchmark-controller:1.1"]
+
+  - id: build-bot-runner
+    name: "gcr.io/cloud-builders/docker"
+    env: ["DOCKER_BUILDKIT=1"]
+    waitFor: ["-"]
+    args: ["build", "-f", "microservices/loadgen/runner/Dockerfile", "-t", "${_REGISTRY}/tradeforces-bot-runner:1.1", "microservices/loadgen/runner"]
+  - id: push-bot-runner
+    name: "gcr.io/cloud-builders/docker"
+    waitFor: ["build-bot-runner"]
+    args: ["push", "${_REGISTRY}/tradeforces-bot-runner:1.1"]
+
+  - id: build-telemetry
+    name: "gcr.io/cloud-builders/docker"
+    env: ["DOCKER_BUILDKIT=1"]
+    waitFor: ["-"]
+    args: ["build", "-f", "microservices/telemetry/Dockerfile", "-t", "${_REGISTRY}/tradeforces-telemetry:1.1", "microservices/telemetry"]
+  - id: push-telemetry
+    name: "gcr.io/cloud-builders/docker"
+    waitFor: ["build-telemetry"]
+    args: ["push", "${_REGISTRY}/tradeforces-telemetry:1.1"]
+
+  - id: build-dashpusher
+    name: "gcr.io/cloud-builders/docker"
+    env: ["DOCKER_BUILDKIT=1"]
+    waitFor: ["-"]
+    args: ["build", "-f", "microservices/extra_services/Dockerfile", "-t", "${_REGISTRY}/tradeforces-dashpusher:1.1", "microservices/extra_services"]
+  - id: push-dashpusher
+    name: "gcr.io/cloud-builders/docker"
+    waitFor: ["build-dashpusher"]
+    args: ["push", "${_REGISTRY}/tradeforces-dashpusher:1.1"]
+
+  - id: build-shadow
+    name: "gcr.io/cloud-builders/docker"
+    env: ["DOCKER_BUILDKIT=1"]
+    waitFor: ["-"]
+    args: ["build", "--build-arg", "BASE_IMAGE=ubuntu:24.04", "-f", "microservices/shadow_engine/Dockerfile", "-t", "${_REGISTRY}/tradeforces-shadow:1.1", "microservices/shadow_engine"]
+  - id: push-shadow
+    name: "gcr.io/cloud-builders/docker"
+    waitFor: ["build-shadow"]
+    args: ["push", "${_REGISTRY}/tradeforces-shadow:1.1"]
+
+  - id: build-contestant
+    name: "gcr.io/cloud-builders/docker"
+    env: ["DOCKER_BUILDKIT=1"]
+    waitFor: ["-"]
+    args: ["build", "-f", "microservices/contestant_engine/Dockerfile", "-t", "${_REGISTRY}/tradeforces-contestant:1.1", "microservices/contestant_engine"]
+  - id: push-contestant
+    name: "gcr.io/cloud-builders/docker"
+    waitFor: ["build-contestant"]
+    args: ["push", "${_REGISTRY}/tradeforces-contestant:1.1"]

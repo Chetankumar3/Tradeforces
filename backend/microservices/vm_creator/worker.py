@@ -255,6 +255,7 @@ spec:
             "submission_id": submission_id,
             "user_id": user_id,
             "docker_image": docker_image,
+            "artifact_registry_url": settings.artifact_registry_url.rstrip("/"),
             "namespace": namespace,
             "node_name": "",
             "contestant_ingress_addr": contestant_addr,

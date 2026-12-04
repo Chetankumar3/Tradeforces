@@ -16,8 +16,10 @@ backend/.env
 .env.*
 
 # Infra
-env.tpl
-gar-key.json
+# (the old main.tf's template still has real secrets baked in; the new
+# Infra/routine/templates/env.tpl only has placeholders, so it's fine to commit)
+Infra/templates/env.tpl
+Infra/templates/gar-key.json
 
 # Local .terraform directories
 **/.terraform/*

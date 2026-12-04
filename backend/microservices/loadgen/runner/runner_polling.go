@@ -267,8 +267,8 @@ func waitForControllerStart(ctx context.Context, cfg config) (time.Time, error) 
 
 func postReady(ctx context.Context, cfg config) error {
 	payload := readyRequest{
-		RunID:    cfg.RunID
-		RunnerID: cfg.RunnerID
+		RunID:    cfg.RunID,
+		RunnerID: cfg.RunnerID,
 	}
 	return postJSON(ctx, cfg.ControllerURL+"/ready", payload, nil)
 }
@@ -315,12 +315,12 @@ func postResults(cfg config, stats *runStats) error {
 	defer cancel()
 
 	payload := map[string]any{
-		"run_id":    cfg.RunID
-		"runner_id": cfg.RunnerID
-		"sent":      stats.sent.Load()
-		"success":   stats.success.Load()
-		"failed":    stats.failed.Load()
-		"dropped":   stats.dropped.Load()
+		"run_id":    cfg.RunID,
+		"runner_id": cfg.RunnerID,
+		"sent":      stats.sent.Load(),
+		"success":   stats.success.Load(),
+		"failed":    stats.failed.Load(),
+		"dropped":   stats.dropped.Load(),
 		"phases":    stats.phases,
 	}
 
@@ -462,13 +462,13 @@ func (g *tickGate) snapshot() phaseSnapshot {
 	defer g.mu.RUnlock()
 
 	return phaseSnapshot{
-		generation:  g.generation
-		phaseActive: g.phaseActive
-		runDone:     g.runDone
-		activeBots:  g.activeBots
-		phaseStart:  g.phaseStart
-		phaseEnd:    g.phaseEnd
-		perBotRPS:   g.perBotRPS
+		generation:  g.generation,
+		phaseActive: g.phaseActive,
+		runDone:     g.runDone,
+		activeBots:  g.activeBots,
+		phaseStart:  g.phaseStart,
+		phaseEnd:    g.phaseEnd,
+		perBotRPS:   g.perBotRPS,
 	}
 }
 
@@ -565,8 +565,6 @@ func runPhases(ctx context.Context, cfg config, gate *tickGate, stats *runStats)
 		start := time.Now()
 		requestsPerSec := runPhaseWithMetrics(ctx, p, active, tick, gate, stats)
 
-		remaining := gate.remainingTokens()
-
 		gate.stopPhase()
 		duration := time.Since(start).Seconds()
 
@@ -589,10 +587,10 @@ func runPhases(ctx context.Context, cfg config, gate *tickGate, stats *runStats)
 
 		// Store phase metrics
 		metrics := phaseMetrics{
-			PhaseName:      p.Name
-			DurationSecs:   p.DurationSeconds
-			RequestsPerSec: requestsPerSec
-			TotalRequests:  phaseSent
+			PhaseName:      p.Name,
+			DurationSecs:   p.DurationSeconds,
+			RequestsPerSec: requestsPerSec,
+			TotalRequests:  phaseSent,
 		}
 		stats.phases = append(stats.phases, metrics)
 
@@ -962,20 +960,20 @@ func (b *bot) planLimit() requestPlan {
 	quantity := b.randomQuantity()
 
 	b.openOrders = append(b.openOrders, openOrder{
-		OrderID:  orderID
-		Side:     side
-		Symbol:   symbol
-		Price:    price
-		Quantity: quantity
+		OrderID:  orderID,
+		Side:     side,
+		Symbol:   symbol,
+		Price:    price,
+		Quantity: quantity,
 	})
 
 	return requestPlan{
-		orderID:   orderID
-		orderType: "LIMIT"
-		side:      side
-		symbol:    symbol
-		price:     price
-		quantity:  quantity
+		orderID:   orderID,
+		orderType: "LIMIT",
+		side:      side,
+		symbol:    symbol,
+		price:     price,
+		quantity:  quantity,
 	}
 }
 
@@ -985,11 +983,11 @@ func (b *bot) planMarket() requestPlan {
 	quantity := b.randomQuantity()
 
 	return requestPlan{
-		orderID:   b.newOrderID()
-		orderType: "MARKET"
-		side:      side
-		symbol:    symbol
-		quantity:  quantity
+		orderID:   b.newOrderID(),
+		orderType: "MARKET",
+		side:      side,
+		symbol:    symbol,
+		quantity:  quantity,
 	}
 }
 
@@ -1000,14 +998,14 @@ func (b *bot) planCancel() requestPlan {
 
 	cancelOrderID := b.newOrderID()
 	return requestPlan{
-		orderID:       cancelOrderID
-		orderType:     "CANCEL"
-		side:          order.Side
-		symbol:        order.Symbol
-		price:         order.Price
-		quantity:      order.Quantity
-		origClOrdID:   order.OrderID
-		cancelOrderID: cancelOrderID
+		orderID:       cancelOrderID,
+		orderType:     "CANCEL",
+		side:          order.Side,
+		symbol:        order.Symbol,
+		price:         order.Price,
+		quantity:      order.Quantity,
+		origClOrdID:   order.OrderID,
+		cancelOrderID: cancelOrderID,
 	}
 }
 
@@ -1117,10 +1115,10 @@ func loadPhases(botsPerPod int) ([]phase, error) {
 	// rps := getenvFloat("TARGET_RPS_PER_POD", float64(activeBots))
 
 	return normalizePhases([]phase{{
-		Name:            "steady"
-		DurationSeconds: 20
-		ActiveBots:      100
-		RPS:             50000
+		Name:            "steady",
+		DurationSeconds: 20,
+		ActiveBots:      100,
+		RPS:             50000,
 	}}, botsPerPod)
 }
 

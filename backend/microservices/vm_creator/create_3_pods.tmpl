@@ -1,3 +1,4 @@
+# Active VM Creator Jinja2 manifest template loaded by worker.py.
 apiVersion: v1
 kind: Pod
 metadata:
@@ -123,7 +124,7 @@ spec:
             - tradeforces-submission
   containers:
   - name: telemetry-container
-    image: us-central1-docker.pkg.dev/project-cdd074dc-6291-4d7f-a2a/tradeforces/tradeforces-telemetry:1.1
+    image: "{{ artifact_registry_url }}/tradeforces-telemetry:1.1"
     imagePullPolicy: Always
     command: ["/app/telemetry-bin"]
     ports:
@@ -203,7 +204,7 @@ spec:
             - tradeforces-submission
   containers:
   - name: shadow-container
-    image: us-central1-docker.pkg.dev/project-cdd074dc-6291-4d7f-a2a/tradeforces/tradeforces-shadow:1.1
+    image: "{{ artifact_registry_url }}/tradeforces-shadow:1.1"
     imagePullPolicy: Always
     command: ["/app/fix_gateway"]
     ports:

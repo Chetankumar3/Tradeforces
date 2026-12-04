@@ -1,0 +1,8 @@
+# Copy to terraform.tfvars (gitignored) and fill in.
+
+project_id      = "tradeforces-prod" # must be globally unique, not yet taken
+billing_account = "XXXXXX-XXXXXX-XXXXXX" # gcloud billing accounts list
+
+# Leave both null for a personal (non-Workspace) Google account.
+# org_id    = "123456789012"
+# folder_id = "123456789012"

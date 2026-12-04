@@ -142,6 +142,7 @@ class TestVMCreatorTemplate:
                 submission_id=42,
                 user_id=7,
                 docker_image="example/image:latest",
+                artifact_registry_url="us-central1-docker.pkg.dev/test-project/tradeforces",
                 namespace="tradeforces",
             )
 
@@ -160,6 +161,12 @@ class TestVMCreatorTemplate:
             "submission-42",
             "shadow-42",
         ]
+        assert resources[1]["spec"]["containers"][0]["image"] == (
+            "us-central1-docker.pkg.dev/test-project/tradeforces/tradeforces-telemetry:1.1"
+        )
+        assert resources[3]["spec"]["containers"][0]["image"] == (
+            "us-central1-docker.pkg.dev/test-project/tradeforces/tradeforces-shadow:1.1"
+        )
 
 
 class TestVMCreatorWorker:
@@ -180,6 +187,7 @@ class TestVMCreatorWorker:
                 submission_id=42,
                 user_id=7,
                 docker_image="example/image:latest",
+                artifact_registry_url="us-central1-docker.pkg.dev/test-project/tradeforces",
                 namespace="tradeforces",
                 contestant_ingress_addr="10.0.0.13",
                 contestant_egress_addr="10.0.0.13",

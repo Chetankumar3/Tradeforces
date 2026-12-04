@@ -1,0 +1,15 @@
+# Copy to terraform.tfvars (gitignored) and fill in.
+# Run `terraform apply` in ../setup first - this folder reads its state.
+
+db_password = "change-me"
+jwt_secret  = "change-me"
+
+# External Redpanda/Kafka account - not provisioned by this Terraform config.
+redpanda_bootstrap_servers = "xxxxx.any.ap-south-1.mpx.prd.cloud.redpanda.com:9092"
+redpanda_sasl_username     = "rp_user"
+redpanda_sasl_password     = "change-me"
+
+# Optional: let your own workstation reach Cloud SQL's public IP directly.
+# sql_authorized_networks = [
+#   { name = "my-laptop", value = "203.0.113.5" }
+# ]
